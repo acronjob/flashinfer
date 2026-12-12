@@ -166,6 +166,7 @@ PERSISTENT_FFN_HIDDEN_K128 = PERSISTENT_FFN_HIDDEN // 128  # 40
 PERSISTENT_FFN_HIDDEN_K32 = PERSISTENT_FFN_HIDDEN // 32  # 160
 PERSISTENT_FFN_INTER = 576
 PERSISTENT_FFN_SUPPORTED_INTERS = LAYER_SUPPORTED_INTERS
+PERSISTENT_FFN_SUPPORTED_SH_INTERS = (*PERSISTENT_FFN_SUPPORTED_INTERS, 288)
 PERSISTENT_FFN_MAX_TOPK = 6
 PERSISTENT_FFN_SH_GU_SPLIT_K = 4
 PERSISTENT_FFN_FC2_OUT_TILES = PERSISTENT_FFN_HIDDEN // 128  # 40
@@ -627,6 +628,8 @@ class W4A8PersistentFFNMegakernel:
         *,
         hidden: int = PERSISTENT_FFN_HIDDEN,
         intermediate: int = PERSISTENT_FFN_INTER,
+        sh_intermediate: int | None = None,
+        ep_world_size: int = 1,
         max_rows: int = 8,
         ctas_per_sm: int = 2,
         sm_count: int | None = None,
@@ -642,6 +645,8 @@ class W4A8PersistentFFNMegakernel:
         top_k = int(top_k)
         hidden = int(hidden)
         intermediate = int(intermediate)
+        resolved_sh_inter = intermediate if sh_intermediate is None else int(sh_intermediate)
+        ep_world_size = int(ep_world_size)
         max_rows = int(max_rows)
         ctas_per_sm = int(ctas_per_sm)
         world_size = int(world_size)
@@ -658,6 +663,19 @@ class W4A8PersistentFFNMegakernel:
                 f"W4A8PersistentFFNMegakernel requires hidden=5120, "
                 f"intermediate in {PERSISTENT_FFN_SUPPORTED_INTERS}, "
                 f"got hidden={hidden}, intermediate={intermediate}"
+            )
+        if (
+            resolved_sh_inter not in PERSISTENT_FFN_SUPPORTED_SH_INTERS
+            or resolved_sh_inter > intermediate
+        ):
+            raise ValueError(
+                f"sh_intermediate must be in {PERSISTENT_FFN_SUPPORTED_SH_INTERS} "
+                f"and <= intermediate ({intermediate}), got {resolved_sh_inter}"
+            )
+        if ep_world_size < 1 or (num_experts % ep_world_size) != 0:
+            raise ValueError(
+                f"ep_world_size ({ep_world_size}) must be a positive divisor of "
+                f"num_experts ({num_experts})"
             )
         if max_rows not in PERSISTENT_FFN_SUPPORTED_MAX_ROWS:
             raise ValueError(
@@ -678,6 +696,9 @@ class W4A8PersistentFFNMegakernel:
         self.top_k = top_k
         self.hidden = hidden
         self.intermediate = intermediate
+        self.sh_intermediate = resolved_sh_inter
+        self.ep_world_size = ep_world_size
+        self.local_num_experts = num_experts // ep_world_size
         self.max_rows = max_rows
         self.span = 8 if max_rows == 8 else 16
         self.log2_span = 3 if self.span == 8 else 4
@@ -689,6 +710,10 @@ class W4A8PersistentFFNMegakernel:
         self.inter_k128_ceil = (intermediate + 127) // 128  # 5, 6, or 9
         self.inter_k128_h0 = (self.inter_k128_ceil + 1) // 2  # 3 (N=768) or 5 (N=1152)
         self.inter_k128_h1 = self.inter_k128_ceil - self.inter_k128_h0  # 3 or 4
+        self.sh_inter_half_tiles = (resolved_sh_inter + 63) // 64  # 5 (288), 9 (576), 12 (768), 18 (1152)
+        self.sh_inter_k128_ceil = (resolved_sh_inter + 127) // 128  # 3 (288), 5 (576), 6 (768), 9 (1152)
+        self.sh_inter_k128_h0 = (self.sh_inter_k128_ceil + 1) // 2
+        self.sh_inter_k128_h1 = self.sh_inter_k128_ceil - self.sh_inter_k128_h0
         self.fc1_n256_tiles_per_proj = intermediate // 256
         self.fc1_n256_tiles_total = (2 * intermediate) // 256  # 6 (N=768) or 9 (N=1152)
         self.fc2_n256_tiles = hidden // 256  # 20
@@ -704,6 +729,7 @@ class W4A8PersistentFFNMegakernel:
                 f"inbox_max_rows ({self.inbox_max_rows}) must be >= max_rows ({self.max_rows})"
             )
         self.full_tail = False
+        self._use_f32_route_out = self.full_tail or (self.ep_world_size > 1)
         self.gate_tasks_per_tg = 0
         self._ws_off_y_norm_bf16 = 0
         self._ws_off_mix_ready = 0
@@ -805,7 +831,7 @@ class W4A8PersistentFFNMegakernel:
 
         if self.csf_inline:
             self.csf_w13_reader, self.csf_down_reader = make_csf_readers(
-                num_experts, intermediate, hidden
+                self.local_num_experts, intermediate, hidden
             )
         else:
             self.csf_w13_reader = None
@@ -869,6 +895,7 @@ class W4A8PersistentFFNMegakernel:
         positions_mode: Int32,
         sh_dn_k_stride: Int32,
         rank: Int32,
+        ep_rank: Int32,
         pm_norm_is_bf16: Int32,
         pm_emit_mxfp8: Int32,
         pm_mma_tile_m_stride: Int32,
@@ -913,6 +940,7 @@ class W4A8PersistentFFNMegakernel:
             positions_mode,
             sh_dn_k_stride,
             rank,
+            ep_rank,
             pm_norm_is_bf16,
             pm_emit_mxfp8,
             pm_mma_tile_m_stride,
@@ -1026,7 +1054,7 @@ class W4A8PersistentFFNMegakernel:
             act_fp8_base = (
                 ws_base
                 + Int64(self._ws_off_sh_inter_fp8_ptx)
-                + Int64(act_tok * Int32(self.inter_k128_ceil * 32) + q * Int32(8))
+                + Int64(act_tok * Int32(self.sh_inter_k128_ceil * 32) + q * Int32(8))
                 * Int64(4)
             )
             act_sf_base = (
@@ -1035,10 +1063,10 @@ class W4A8PersistentFFNMegakernel:
                 + Int64(act_tok * Int32(_INTER_SF_ROW_STRIDE))
             )
             sfa_ot_base = sh_dn_sfa_base + Int64(
-                ot * Int32(self.inter_k128_ceil * 128)
+                ot * Int32(self.sh_inter_k128_ceil * 128)
             ) * Int64(4)
 
-            if cutlass.const_expr(not self.n64_repack):
+            if cutlass.const_expr((self.sh_intermediate % 128) == 0):
                 _ld_sh_dn = (
                     _ld_global_ca_u32
                     if cutlass.const_expr(self.max_tgs > 1)
@@ -1048,12 +1076,12 @@ class W4A8PersistentFFNMegakernel:
                 sl_start = (
                     Int32(0)
                     if (two_tile != Int32(0) or k_half == Int32(0))
-                    else Int32(self.inter_k128_h0)
+                    else Int32(self.sh_inter_k128_h0)
                 )
                 sl_end = (
-                    Int32(self.inter_k128_ceil)
+                    Int32(self.sh_inter_k128_ceil)
                     if (two_tile != Int32(0) or k_half != Int32(0))
-                    else Int32(self.inter_k128_h0)
+                    else Int32(self.sh_inter_k128_h0)
                 )
                 for k128_sl in cutlass.range(sl_start, sl_end, unroll=1):
                     b0, b1, b2, b3, b4, b5, b6, b7 = ld_global_ca_v8_u32(
@@ -1111,6 +1139,175 @@ class W4A8PersistentFFNMegakernel:
                             s,
                             s,
                         )
+            elif cutlass.const_expr(self.sh_intermediate == 288):
+                # SH_N=288 (TP=8): 9 K32 slices (slices 0..1 full 4 K32s + slice 2 has 1 K32)
+                _ld_sh_dn = (
+                    _ld_global_ca_u32
+                    if cutlass.const_expr(self.max_tgs > 1)
+                    else ld_global_cs_u32_ro
+                )
+                if two_tile != Int32(0) or k_half == Int32(0):
+                    sl_end_h0 = Int32(2) if two_tile != Int32(0) else Int32(1)
+                    k128_sl = Int32(0)
+                    while k128_sl < sl_end_h0:
+                        b0, b1, b2, b3, b4, b5, b6, b7 = ld_global_ca_v8_u32(
+                            act_fp8_base + Int64(k128_sl) * Int64(32 * 4)
+                        )
+                        sfb = _ld_global_ca_u32(act_sf_base + Int64(k128_sl) * Int64(4))
+                        sfa_sl = sfa_ot_base + Int64(k128_sl) * Int64(128 * 4)
+                        sfa0 = _ld_sh_dn(sfa_sl + Int64(sf0_lane_off) * Int64(4))
+                        sfa1 = _ld_sh_dn(sfa_sl + Int64(sf1_lane_off) * Int64(4))
+                        k_sl_byte = Int64(k128_sl) * Int64(128)
+                        b_pairs = ((b0, b1), (b2, b3), (b4, b5), (b6, b7))
+                        for s in cutlass.range_constexpr(4):
+                            k_byte = k_sl_byte + Int64(s * 32)
+                            w0 = _ld_sh_dn(row0_a_ptr + k_byte)
+                            w1 = _ld_sh_dn(row0_b_ptr + k_byte)
+                            w2 = _ld_sh_dn(row0_a_ptr + k_byte + Int64(16))
+                            w3 = _ld_sh_dn(row0_b_ptr + k_byte + Int64(16))
+                            u0 = _ld_sh_dn(row1_a_ptr + k_byte)
+                            u1 = _ld_sh_dn(row1_b_ptr + k_byte)
+                            u2 = _ld_sh_dn(row1_a_ptr + k_byte + Int64(16))
+                            u3 = _ld_sh_dn(row1_b_ptr + k_byte + Int64(16))
+                            a00, a01, a02, a03 = mma_mxf8_mxf8_m16n8k32_imm(
+                                a00,
+                                a01,
+                                a02,
+                                a03,
+                                w0,
+                                w1,
+                                w2,
+                                w3,
+                                b_pairs[s][0],
+                                b_pairs[s][1],
+                                sfa0,
+                                sfb,
+                                s,
+                                s,
+                            )
+                            a10, a11, a12, a13 = mma_mxf8_mxf8_m16n8k32_imm(
+                                a10,
+                                a11,
+                                a12,
+                                a13,
+                                u0,
+                                u1,
+                                u2,
+                                u3,
+                                b_pairs[s][0],
+                                b_pairs[s][1],
+                                sfa1,
+                                sfb,
+                                s,
+                                s,
+                            )
+                        k128_sl = k128_sl + Int32(1)
+                    if two_tile == Int32(0):
+                        # k128_sl == 1, s == 0 (k32 == 4)
+                        b0, b1 = _ld_global_ca_v2_u32(act_fp8_base + Int64(1 * 32 * 4))
+                        sfb = _ld_global_ca_u32(act_sf_base + Int64(1 * 4))
+                        sfa0 = _ld_sh_dn(
+                            sfa_ot_base + Int64(1 * 128 + sf0_lane_off) * Int64(4)
+                        )
+                        sfa1 = _ld_sh_dn(
+                            sfa_ot_base + Int64(1 * 128 + sf1_lane_off) * Int64(4)
+                        )
+                        k_byte = Int64(4 * 32)
+                        w0 = _ld_sh_dn(row0_a_ptr + k_byte)
+                        w1 = _ld_sh_dn(row0_b_ptr + k_byte)
+                        w2 = _ld_sh_dn(row0_a_ptr + k_byte + Int64(16))
+                        w3 = _ld_sh_dn(row0_b_ptr + k_byte + Int64(16))
+                        u0 = _ld_sh_dn(row1_a_ptr + k_byte)
+                        u1 = _ld_sh_dn(row1_b_ptr + k_byte)
+                        u2 = _ld_sh_dn(row1_a_ptr + k_byte + Int64(16))
+                        u3 = _ld_sh_dn(row1_b_ptr + k_byte + Int64(16))
+                        a00, a01, a02, a03 = mma_mxf8_mxf8_m16n8k32_imm(
+                            a00, a01, a02, a03, w0, w1, w2, w3, b0, b1, sfa0, sfb, 0, 0
+                        )
+                        a10, a11, a12, a13 = mma_mxf8_mxf8_m16n8k32_imm(
+                            a10, a11, a12, a13, u0, u1, u2, u3, b0, b1, sfa1, sfb, 0, 0
+                        )
+                if two_tile == Int32(0) and k_half == Int32(1):
+                    # k128_sl == 1, s in 1..3 (k32 in 5..7)
+                    b0, b1, b2, b3, b4, b5, b6, b7 = ld_global_ca_v8_u32(
+                        act_fp8_base + Int64(1 * 32 * 4)
+                    )
+                    sfb = _ld_global_ca_u32(act_sf_base + Int64(1 * 4))
+                    sfa0 = _ld_sh_dn(
+                        sfa_ot_base + Int64(1 * 128 + sf0_lane_off) * Int64(4)
+                    )
+                    sfa1 = _ld_sh_dn(
+                        sfa_ot_base + Int64(1 * 128 + sf1_lane_off) * Int64(4)
+                    )
+                    b_pairs1 = ((b2, b3), (b4, b5), (b6, b7))
+                    for idx_s in cutlass.range_constexpr(3):
+                        s = idx_s + 1
+                        k_byte = Int64((4 + s) * 32)
+                        w0 = _ld_sh_dn(row0_a_ptr + k_byte)
+                        w1 = _ld_sh_dn(row0_b_ptr + k_byte)
+                        w2 = _ld_sh_dn(row0_a_ptr + k_byte + Int64(16))
+                        w3 = _ld_sh_dn(row0_b_ptr + k_byte + Int64(16))
+                        u0 = _ld_sh_dn(row1_a_ptr + k_byte)
+                        u1 = _ld_sh_dn(row1_b_ptr + k_byte)
+                        u2 = _ld_sh_dn(row1_a_ptr + k_byte + Int64(16))
+                        u3 = _ld_sh_dn(row1_b_ptr + k_byte + Int64(16))
+                        a00, a01, a02, a03 = mma_mxf8_mxf8_m16n8k32_imm(
+                            a00,
+                            a01,
+                            a02,
+                            a03,
+                            w0,
+                            w1,
+                            w2,
+                            w3,
+                            b_pairs1[idx_s][0],
+                            b_pairs1[idx_s][1],
+                            sfa0,
+                            sfb,
+                            s,
+                            s,
+                        )
+                        a10, a11, a12, a13 = mma_mxf8_mxf8_m16n8k32_imm(
+                            a10,
+                            a11,
+                            a12,
+                            a13,
+                            u0,
+                            u1,
+                            u2,
+                            u3,
+                            b_pairs1[idx_s][0],
+                            b_pairs1[idx_s][1],
+                            sfa1,
+                            sfb,
+                            s,
+                            s,
+                        )
+                if two_tile != Int32(0) or k_half == Int32(1):
+                    # k128_sl == 2, s == 0 (k32 == 8)
+                    b0, b1 = _ld_global_ca_v2_u32(act_fp8_base + Int64(2 * 32 * 4))
+                    sfb = _ld_global_ca_u32(act_sf_base + Int64(2 * 4))
+                    sfa0 = _ld_sh_dn(
+                        sfa_ot_base + Int64(2 * 128 + sf0_lane_off) * Int64(4)
+                    )
+                    sfa1 = _ld_sh_dn(
+                        sfa_ot_base + Int64(2 * 128 + sf1_lane_off) * Int64(4)
+                    )
+                    k_byte = Int64(8 * 32)
+                    w0 = _ld_sh_dn(row0_a_ptr + k_byte)
+                    w1 = _ld_sh_dn(row0_b_ptr + k_byte)
+                    w2 = _ld_sh_dn(row0_a_ptr + k_byte + Int64(16))
+                    w3 = _ld_sh_dn(row0_b_ptr + k_byte + Int64(16))
+                    u0 = _ld_sh_dn(row1_a_ptr + k_byte)
+                    u1 = _ld_sh_dn(row1_b_ptr + k_byte)
+                    u2 = _ld_sh_dn(row1_a_ptr + k_byte + Int64(16))
+                    u3 = _ld_sh_dn(row1_b_ptr + k_byte + Int64(16))
+                    a00, a01, a02, a03 = mma_mxf8_mxf8_m16n8k32_imm(
+                        a00, a01, a02, a03, w0, w1, w2, w3, b0, b1, sfa0, sfb, 0, 0
+                    )
+                    a10, a11, a12, a13 = mma_mxf8_mxf8_m16n8k32_imm(
+                        a10, a11, a12, a13, u0, u1, u2, u3, b0, b1, sfa1, sfb, 0, 0
+                    )
             else:
                 # N=576: 18 K32 slices (slices 0..3 full 4 K32s + slice 4 has 2 K32s)
                 if two_tile != Int32(0) or k_half == Int32(0):
@@ -1495,7 +1692,7 @@ class W4A8PersistentFFNMegakernel:
             s4, s5 = unpack_bf16x2_fast(su2)
             s6, s7 = unpack_bf16x2_fast(su3)
 
-            if cutlass.const_expr(self.full_tail):
+            if cutlass.const_expr(self._use_f32_route_out):
                 # FP32 yracc[tok, col0..col0+7] accumulated by coalesced 128-bit red4 in FC2;
                 # read + clear in-place (3.5x less memory traffic than 6x BF16 route_out!).
                 yr_ptr = (
@@ -2040,6 +2237,7 @@ class W4A8PersistentFFNMegakernel:
         positions_mode: Int32,
         sh_dn_k_stride: Int32,
         rank: Int32,
+        ep_rank: Int32,
         pm_norm_is_bf16: Int32,
         pm_emit_mxfp8: Int32,
         pm_mma_tile_m_stride: Int32,
@@ -2267,6 +2465,7 @@ class W4A8PersistentFFNMegakernel:
             has_vision_bias,
             sh_dn_k_stride,
             rank,
+            ep_rank,
             pm_norm_is_bf16,
             pm_emit_mxfp8,
             pm_mma_tile_m_stride,
@@ -2349,6 +2548,7 @@ class W4A8PersistentFFNMegakernel:
         has_vision_bias: Int32,
         sh_dn_k_stride: Int32,
         rank: Int32,
+        ep_rank: Int32,
         pm_norm_is_bf16: Int32,
         pm_emit_mxfp8: Int32,
         pm_mma_tile_m_stride: Int32,
@@ -3190,47 +3390,62 @@ class W4A8PersistentFFNMegakernel:
                                         sum_sc + Float32(1e-20),
                                     )
                                     if lane < Int32(self.top_k) and slot_id >= Int32(0):
-                                        p_idx = r_tok * Int32(self.top_k) + lane
-                                        w_val = slot_sc * inv_sum
-                                        st_global_f32(
-                                            ws_base
-                                            + Int64(self._ws_off_topk_w)
-                                            + Int64(p_idx) * Int64(4),
-                                            w_val,
-                                        )
-                                        pos_e = atom_add_acq_rel_gpu_i32(
-                                            ws_base
-                                            + Int64(self._ws_off_ecount)
-                                            + Int64(slot_id) * Int64(4),
-                                            Int32(1),
-                                        )
-                                        st_global_i32(
-                                            ws_base
-                                            + Int64(self._ws_off_table_routes)
-                                            + Int64(
-                                                slot_id * Int32(self.max_rows) + pos_e
-                                            )
-                                            * Int64(4),
-                                            p_idx,
-                                        )
-                                        if (pos_e & Int32(self.span - 1)) == Int32(0):
-                                            ent = atom_add_acq_rel_gpu_i32(
+                                        local_e = slot_id
+                                        is_local = Int32(1)
+                                        if cutlass.const_expr(self.ep_world_size > 1):
+                                            if (
+                                                slot_id % Int32(self.ep_world_size)
+                                            ) == ep_rank:
+                                                local_e = slot_id // Int32(
+                                                    self.ep_world_size
+                                                )
+                                            else:
+                                                is_local = Int32(0)
+                                        if is_local != Int32(0):
+                                            p_idx = r_tok * Int32(self.top_k) + lane
+                                            w_val = slot_sc * inv_sum
+                                            st_global_f32(
                                                 ws_base
-                                                + Int64(self._ws_off_num_groups),
+                                                + Int64(self._ws_off_topk_w)
+                                                + Int64(p_idx) * Int64(4),
+                                                w_val,
+                                            )
+                                            pos_e = atom_add_acq_rel_gpu_i32(
+                                                ws_base
+                                                + Int64(self._ws_off_ecount)
+                                                + Int64(local_e) * Int64(4),
                                                 Int32(1),
                                             )
                                             st_global_i32(
                                                 ws_base
-                                                + Int64(self._ws_off_entry_expert)
-                                                + Int64(ent) * Int64(4),
-                                                slot_id,
+                                                + Int64(self._ws_off_table_routes)
+                                                + Int64(
+                                                    local_e * Int32(self.max_rows)
+                                                    + pos_e
+                                                )
+                                                * Int64(4),
+                                                p_idx,
                                             )
-                                            st_global_i32(
-                                                ws_base
-                                                + Int64(self._ws_off_entry_chunk)
-                                                + Int64(ent) * Int64(4),
-                                                pos_e >> Int32(self.log2_span),
-                                            )
+                                            if (pos_e & Int32(self.span - 1)) == Int32(
+                                                0
+                                            ):
+                                                ent = atom_add_acq_rel_gpu_i32(
+                                                    ws_base
+                                                    + Int64(self._ws_off_num_groups),
+                                                    Int32(1),
+                                                )
+                                                st_global_i32(
+                                                    ws_base
+                                                    + Int64(self._ws_off_entry_expert)
+                                                    + Int64(ent) * Int64(4),
+                                                    local_e,
+                                                )
+                                                st_global_i32(
+                                                    ws_base
+                                                    + Int64(self._ws_off_entry_chunk)
+                                                    + Int64(ent) * Int64(4),
+                                                    pos_e >> Int32(self.log2_span),
+                                                )
                         else:
                             tok_pass = Int32(0)
                             while tok_pass < tg_cnt:
@@ -3377,50 +3592,73 @@ class W4A8PersistentFFNMegakernel:
                                         if lane < Int32(
                                             self.top_k
                                         ) and slot_id >= Int32(0):
-                                            p_idx = r_tok * Int32(self.top_k) + lane
-                                            w_val = slot_sc * inv_sum
-                                            st_global_f32(
-                                                ws_base
-                                                + Int64(self._ws_off_topk_w)
-                                                + Int64(p_idx) * Int64(4),
-                                                w_val,
-                                            )
-                                            pos_e = atom_add_acq_rel_gpu_i32(
-                                                ws_base
-                                                + Int64(self._ws_off_ecount)
-                                                + Int64(slot_id) * Int64(4),
-                                                Int32(1),
-                                            )
-                                            st_global_i32(
-                                                ws_base
-                                                + Int64(self._ws_off_table_routes)
-                                                + Int64(
-                                                    slot_id * Int32(self.max_rows)
-                                                    + pos_e
-                                                )
-                                                * Int64(4),
-                                                p_idx,
-                                            )
-                                            if (pos_e & Int32(self.span - 1)) == Int32(
-                                                0
+                                            local_e = slot_id
+                                            is_local = Int32(1)
+                                            if cutlass.const_expr(
+                                                self.ep_world_size > 1
                                             ):
-                                                ent = atom_add_acq_rel_gpu_i32(
+                                                if (
+                                                    slot_id
+                                                    % Int32(self.ep_world_size)
+                                                ) == ep_rank:
+                                                    local_e = slot_id // Int32(
+                                                        self.ep_world_size
+                                                    )
+                                                else:
+                                                    is_local = Int32(0)
+                                            if is_local != Int32(0):
+                                                p_idx = (
+                                                    r_tok * Int32(self.top_k) + lane
+                                                )
+                                                w_val = slot_sc * inv_sum
+                                                st_global_f32(
                                                     ws_base
-                                                    + Int64(self._ws_off_num_groups),
+                                                    + Int64(self._ws_off_topk_w)
+                                                    + Int64(p_idx) * Int64(4),
+                                                    w_val,
+                                                )
+                                                pos_e = atom_add_acq_rel_gpu_i32(
+                                                    ws_base
+                                                    + Int64(self._ws_off_ecount)
+                                                    + Int64(local_e) * Int64(4),
                                                     Int32(1),
                                                 )
                                                 st_global_i32(
                                                     ws_base
-                                                    + Int64(self._ws_off_entry_expert)
-                                                    + Int64(ent) * Int64(4),
-                                                    slot_id,
+                                                    + Int64(self._ws_off_table_routes)
+                                                    + Int64(
+                                                        local_e * Int32(self.max_rows)
+                                                        + pos_e
+                                                    )
+                                                    * Int64(4),
+                                                    p_idx,
                                                 )
-                                                st_global_i32(
-                                                    ws_base
-                                                    + Int64(self._ws_off_entry_chunk)
-                                                    + Int64(ent) * Int64(4),
-                                                    pos_e >> Int32(self.log2_span),
-                                                )
+                                                if (
+                                                    pos_e & Int32(self.span - 1)
+                                                ) == Int32(0):
+                                                    ent = atom_add_acq_rel_gpu_i32(
+                                                        ws_base
+                                                        + Int64(
+                                                            self._ws_off_num_groups
+                                                        ),
+                                                        Int32(1),
+                                                    )
+                                                    st_global_i32(
+                                                        ws_base
+                                                        + Int64(
+                                                            self._ws_off_entry_expert
+                                                        )
+                                                        + Int64(ent) * Int64(4),
+                                                        local_e,
+                                                    )
+                                                    st_global_i32(
+                                                        ws_base
+                                                        + Int64(
+                                                            self._ws_off_entry_chunk
+                                                        )
+                                                        + Int64(ent) * Int64(4),
+                                                        pos_e >> Int32(self.log2_span),
+                                                    )
                                 tok_pass = tok_pass + Int32(PERSISTENT_FFN_WARPS)
                         cute.arch.sync_threads()
                         if tid == Int32(0):
@@ -3484,7 +3722,7 @@ class W4A8PersistentFFNMegakernel:
         # Wait for Phase 0 quantization before Early SH1.
         # On full_tail r8/r16 with disjoint lock-free SH1 CTAs, only the dedicated SH1 CTAs
         # wait on phase0_ready; all other CTAs skip straight to route_ready (strictly after phase0_ready!).
-        sh_tasks_per_tg = self.inter_half_tiles * self.sh_gu_split_k
+        sh_tasks_per_tg = self.sh_inter_half_tiles * self.sh_gu_split_k
         disjoint_sh1 = (
             self.full_tail
             and self.max_tgs == 1
@@ -3571,11 +3809,8 @@ class W4A8PersistentFFNMegakernel:
 
                     proj = warp >> Int32(2)  # 0=Gate, 1=Up
                     local_w = warp & Int32(3)
-                    row_base = (
-                        proj * Int32(self.intermediate)
-                        + half_tile * Int32(64)
-                        + local_w * Int32(16)
-                    )
+                    row_local = half_tile * Int32(64) + local_w * Int32(16)
+                    row_base = proj * Int32(self.sh_intermediate) + row_local
                     row_a = row_base + g
                     row_b = row_a + Int32(8)
                     sf_row = row_base + g + (lane & Int32(1)) * Int32(8)
@@ -3602,7 +3837,16 @@ class W4A8PersistentFFNMegakernel:
                     e2 = Float32(0.0)
                     e3 = Float32(0.0)
 
-                    if tg_cnt > Int32(0):
+                    sh_row_ok = (
+                        Int32(1)
+                        if cutlass.const_expr((self.sh_intermediate % 64) == 0)
+                        else (
+                            Int32(1)
+                            if row_local < Int32(self.sh_intermediate)
+                            else Int32(0)
+                        )
+                    )
+                    if tg_cnt > Int32(0) and sh_row_ok != Int32(0):
                         ra_base = (
                             sh_gu_vals_base
                             + Int64(row_a) * Int64(PERSISTENT_FFN_HIDDEN)
@@ -3779,7 +4023,7 @@ class W4A8PersistentFFNMegakernel:
                                         s,
                                     )
 
-                    sh_tile_id = sh_tg * Int32(self.inter_half_tiles) + half_tile
+                    sh_tile_id = sh_tg * Int32(self.sh_inter_half_tiles) + half_tile
                     if cutlass.const_expr(self.full_tail):
                         # 1-slot coalesced 128-bit red.global.add.v4.f32 (supports sh_gu_split_k=8 in 1/4 workspace!)
                         dst_p_base = (
@@ -3982,7 +4226,9 @@ class W4A8PersistentFFNMegakernel:
                                     ),
                                     ws_base
                                     + Int64(self._ws_off_sh_inter_fp8_ptx)
-                                    + Int64(glob_tok * Int32(self.inter_k128_ceil * 32))
+                                    + Int64(
+                                        glob_tok * Int32(self.sh_inter_k128_ceil * 32)
+                                    )
                                     * Int64(4),
                                     ws_base
                                     + Int64(self._ws_off_sh_inter_sf)
@@ -4001,7 +4247,7 @@ class W4A8PersistentFFNMegakernel:
                                 Int32(1),
                             )
                             if done_sh == live_tgs_sh * Int32(
-                                self.inter_half_tiles
+                                self.sh_inter_half_tiles
                             ) - Int32(1):
                                 st_release_gpu_u32(
                                     ws_base + Int64(self._ws_off_sh_gu_ready), Uint32(1)
@@ -5210,6 +5456,13 @@ class W4A8PersistentFFNMegakernel:
                 ot = t_c2 if ng == Int32(0) else (t_c2 // ng)
                 if ng == Int32(0):
                     if tid == Int32(0):
+                        if live_tgs_fc2 > Int32(0):
+                            spin_wait_ge_u32(
+                                ws_base
+                                + Int64(self._ws_off_sh2_chunk_done)
+                                + Int64(ot) * Int64(4),
+                                live_tgs_fc2.to(Uint32),
+                            )
                         st_shared_i32(smem_flag, Int32(1))
                     cute.arch.sync_threads()
                 else:
@@ -6198,7 +6451,7 @@ class W4A8PersistentFFNMegakernel:
                                     s,
                                 )
 
-                    if cutlass.const_expr(self.full_tail):
+                    if cutlass.const_expr(self._use_f32_route_out):
                         # Reduce k_half in smem_base (zero bank conflicts, 2x fewer global red4 atomics
                         # and 0 intra-CTA yracc collisions!) when two_tile == 0; direct red4 on two_tile != 0.
                         v0, v1, v2, v3 = _transpose_mma_16x8(a00, a01, a02, a03, lane)
@@ -6693,13 +6946,19 @@ def _compile_w4a8_persistent_ffn_cached(
     fuse_post_mhc: bool,
     two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
     inbox_max_rows: int | None = None,
+    sh_intermediate: int | None = None,
+    ep_world_size: int = 1,
 ):
     resolved_inbox_rows = max_rows if inbox_max_rows is None else int(inbox_max_rows)
+    resolved_sh_inter = int(intermediate if sh_intermediate is None else sh_intermediate)
+    ep_ws = int(ep_world_size)
     kernel = W4A8PersistentFFNMegakernel(
         num_experts=num_experts,
         top_k=top_k,
         hidden=hidden,
         intermediate=intermediate,
+        sh_intermediate=resolved_sh_inter,
+        ep_world_size=ep_ws,
         max_rows=max_rows,
         ctas_per_sm=ctas_per_sm,
         sm_count=sm_count,
@@ -6716,6 +6975,8 @@ def _compile_w4a8_persistent_ffn_cached(
         int(top_k),
         int(hidden),
         int(intermediate),
+        int(resolved_sh_inter),
+        int(ep_ws),
         int(max_rows),
         int(ctas_per_sm),
         int(sm_count),
@@ -6769,8 +7030,9 @@ def _compile_w4a8_persistent_ffn_cached(
             Int32(0),  # has_vision_bias
             Int32(0),  # has_valid_tokens
             Int32(0),  # positions_mode
-            Int32(intermediate),  # sh_dn_k_stride
+            Int32(resolved_sh_inter),  # sh_dn_k_stride
             Int32(0),  # rank
+            Int32(0),  # ep_rank
             Int32(1),  # pm_norm_is_bf16
             Int32(0),  # pm_emit_mxfp8
             Int32(0),  # pm_mma_tile_m_stride
@@ -6779,7 +7041,7 @@ def _compile_w4a8_persistent_ffn_cached(
             Float32(1e-6),  # pm_norm_eps
             Float32(0.0),  # pm_min_amax
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("moe.w4a8.persistent_ffn", 33, key),
+            compile_spec=KernelCompileSpec.from_key("moe.w4a8.persistent_ffn", 34, key),
         )
         # Eagerly materialize device CUDA module on this rank's context so concurrent
         # multi-GPU Push-v2 launches never trigger lazy cuModuleLoadData context syncs.
@@ -6794,6 +7056,8 @@ def _compile_w4a8_persistent_ffn_cached(
             "top_k": int(top_k),
             "hidden": int(hidden),
             "intermediate": int(intermediate),
+            "sh_intermediate": int(resolved_sh_inter),
+            "ep_world_size": int(ep_ws),
             "max_rows": int(max_rows),
             "ctas_per_sm": int(ctas_per_sm),
             "sm_count": int(sm_count),
@@ -6815,6 +7079,8 @@ def compile_w4a8_persistent_ffn(
     top_k: int,
     hidden: int = PERSISTENT_FFN_HIDDEN,
     intermediate: int = PERSISTENT_FFN_INTER,
+    sh_intermediate: int | None = None,
+    ep_world_size: int = 1,
     max_rows: int = 8,
     ctas_per_sm: int = 2,
     sm_count: int | None = None,
@@ -6832,6 +7098,7 @@ def compile_w4a8_persistent_ffn(
         get_active_sm_count(device_index) if sm_count is None else int(sm_count)
     )
     resolved_inbox_rows = int(max_rows if inbox_max_rows is None else inbox_max_rows)
+    resolved_sh_inter = int(intermediate if sh_intermediate is None else sh_intermediate)
     return _compile_w4a8_persistent_ffn_cached(
         device_index,
         int(num_experts),
@@ -6848,6 +7115,8 @@ def compile_w4a8_persistent_ffn(
         bool(fuse_post_mhc),
         int(two_shot_w1_min),
         resolved_inbox_rows,
+        resolved_sh_inter,
+        int(ep_world_size),
     )
 
 
@@ -6874,6 +7143,9 @@ def launch_w4a8_persistent_ffn(
     num_valid_tokens: torch.Tensor | None = None,
     positions: torch.Tensor | None = None,
     intermediate: int | None = None,
+    sh_intermediate: int | None = None,
+    ep_world_size: int = 1,
+    ep_rank: int = 0,
     max_rows: int | None = None,
     sh_dn_k_stride: int | None = None,
     ctas_per_sm: int | None = None,
@@ -6906,18 +7178,31 @@ def launch_w4a8_persistent_ffn(
         or not out.is_contiguous()
     ):
         raise ValueError("out must be contiguous BF16 matching y_norm shape")
+    resolved_sh_inter = (
+        int(sh_gu_vals.shape[0]) // 2
+        if sh_intermediate is None
+        else int(sh_intermediate)
+    )
     resolved_inter = (
-        int(sh_gu_vals.shape[0]) // 2 if intermediate is None else int(intermediate)
+        resolved_sh_inter if intermediate is None else int(intermediate)
     )
     if resolved_inter not in PERSISTENT_FFN_SUPPORTED_INTERS:
         raise ValueError(
             f"intermediate must be in {PERSISTENT_FFN_SUPPORTED_INTERS}, "
             f"got {resolved_inter}"
         )
-    if int(sh_gu_vals.shape[0]) != 2 * resolved_inter:
+    if (
+        resolved_sh_inter not in PERSISTENT_FFN_SUPPORTED_SH_INTERS
+        or resolved_sh_inter > resolved_inter
+    ):
+        raise ValueError(
+            f"sh_intermediate must be in {PERSISTENT_FFN_SUPPORTED_SH_INTERS} "
+            f"and <= intermediate ({resolved_inter}), got {resolved_sh_inter}"
+        )
+    if int(sh_gu_vals.shape[0]) != 2 * resolved_sh_inter:
         raise ValueError(
             f"sh_gu_vals rows ({int(sh_gu_vals.shape[0])}) must equal "
-            f"2 * intermediate ({2 * resolved_inter})"
+            f"2 * sh_intermediate ({2 * resolved_sh_inter})"
         )
     resolved_max_rows = (
         _resolve_regime_max_rows(m_tokens) if max_rows is None else int(max_rows)
@@ -6944,6 +7229,14 @@ def launch_w4a8_persistent_ffn(
             "allreduce_peer_ptrs is required when allreduce_world_size > 1"
         )
     num_experts = int(w_router.shape[0])
+    ep_ws = int(ep_world_size)
+    ep_r = int(ep_rank)
+    if ep_ws < 1 or (num_experts % ep_ws) != 0:
+        raise ValueError(
+            f"ep_world_size ({ep_ws}) must be a positive divisor of num_experts ({num_experts})"
+        )
+    if not (0 <= ep_r < ep_ws):
+        raise ValueError(f"ep_rank ({ep_r}) must be in 0..{ep_ws - 1}")
     resolved_cps = (
         2
         if (
@@ -6958,7 +7251,7 @@ def launch_w4a8_persistent_ffn(
         else (1 if ctas_per_sm is None else int(ctas_per_sm))
     )
     resolved_k_stride = validate_sh_dn_k_stride(
-        resolved_inter, sh_dn_vals, sh_dn_k_stride
+        resolved_sh_inter, sh_dn_vals, sh_dn_k_stride
     )
 
     has_vcb = (vision_correction_bias is not None) and (image_mask is not None)
@@ -7043,6 +7336,8 @@ def launch_w4a8_persistent_ffn(
             top_k=int(top_k),
             hidden=hidden,
             intermediate=resolved_inter,
+            sh_intermediate=resolved_sh_inter,
+            ep_world_size=ep_ws,
             max_rows=resolved_max_rows,
             ctas_per_sm=resolved_cps,
             sm_count=sm_count,
@@ -7061,6 +7356,8 @@ def launch_w4a8_persistent_ffn(
             "top_k": int(top_k),
             "hidden": int(hidden),
             "intermediate": int(resolved_inter),
+            "sh_intermediate": int(resolved_sh_inter),
+            "ep_world_size": int(ep_ws),
             "max_rows": int(resolved_max_rows),
             "ctas_per_sm": int(resolved_cps),
             "use_pdl": bool(use_pdl),
@@ -7118,6 +7415,7 @@ def launch_w4a8_persistent_ffn(
                 Int32(positions_mode),
                 Int32(resolved_k_stride),
                 Int32(int(allreduce_rank)),
+                Int32(ep_r),
                 Int32(pm_norm_is_bf16),
                 Int32(1 if pm_emit_mx else 0),
                 Int32(pm_mma_tile_m_stride),
@@ -7137,6 +7435,7 @@ __all__ = [
     "PERSISTENT_FFN_MAX_ROWS",
     "PERSISTENT_FFN_SUPPORTED_INTERS",
     "PERSISTENT_FFN_SUPPORTED_MAX_ROWS",
+    "PERSISTENT_FFN_SUPPORTED_SH_INTERS",
     "PERSISTENT_FFN_WORKSPACE_BYTES",
     "W4A8PersistentFFNMegakernel",
     "compile_w4a8_persistent_ffn",

@@ -67,6 +67,7 @@ def validate_compiled_meta(
 
 
 _ALLOWED_SH_DN_K_STRIDES: Dict[int, Tuple[int, ...]] = {
+    288: (288, 320, 384),
     576: (576, 640),
     768: (768, 896),
     1152: (1152, 1280),

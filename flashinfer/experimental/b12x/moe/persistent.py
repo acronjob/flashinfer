@@ -32,6 +32,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "._shared.kernels.w4a8_persistent_ffn",
         "PERSISTENT_FFN_SUPPORTED_INTERS",
     ),
+    "PERSISTENT_FFN_SUPPORTED_SH_INTERS": (
+        "._shared.kernels.w4a8_persistent_ffn",
+        "PERSISTENT_FFN_SUPPORTED_SH_INTERS",
+    ),
     # Explicit alias of resolve_layer_max_rows for FFN-only callers.
     "resolve_regime_max_rows": (
         "._shared.kernels.w4a8_persistent_layer",
@@ -161,6 +165,7 @@ if TYPE_CHECKING:
         PERSISTENT_FFN_HIDDEN,
         PERSISTENT_FFN_MAX_ROWS,
         PERSISTENT_FFN_SUPPORTED_INTERS,
+        PERSISTENT_FFN_SUPPORTED_SH_INTERS,
         compile_w4a8_persistent_ffn,
         launch_w4a8_persistent_ffn,
         persistent_ffn_workspace_nbytes,
