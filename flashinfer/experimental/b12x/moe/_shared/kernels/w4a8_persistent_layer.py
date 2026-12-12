@@ -254,6 +254,14 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
         self.inter_k128_ceil = (intermediate + 127) // 128
         self.inter_k128_h0 = (self.inter_k128_ceil + 1) // 2
         self.inter_k128_h1 = self.inter_k128_ceil - self.inter_k128_h0
+        self.sh_intermediate = intermediate
+        self.sh_inter_half_tiles = self.inter_half_tiles
+        self.sh_inter_k128_ceil = self.inter_k128_ceil
+        self.sh_inter_k128_h0 = self.inter_k128_h0
+        self.sh_inter_k128_h1 = self.inter_k128_h1
+        self.ep_world_size = 1
+        self.local_num_experts = num_experts
+        self._use_f32_route_out = self.full_tail
         self.fc1_n256_tiles_per_proj = intermediate // 256
         self.fc1_n256_tiles_total = (2 * intermediate) // 256
         self.fc2_n256_tiles = hidden // 256
@@ -1648,6 +1656,7 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
             has_vision_bias,
             sh_dn_k_stride,
             rank,
+            Int32(0),
             pm_norm_is_bf16,
             pm_emit_mxfp8,
             pm_mma_tile_m_stride,
