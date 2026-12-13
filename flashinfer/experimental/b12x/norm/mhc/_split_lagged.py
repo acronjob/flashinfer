@@ -98,7 +98,13 @@ CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS = 1
 _MAX_CLUSTER_ALLREDUCE_SIZE = 4
 CLUSTER_AR_MHC_WORLD_SIZES = (2, 3, 4, 6, 8)
 CLUSTER_AR_MHC_CLUSTER_SIZES = (1, 2, 4, 8)
-_CLUSTER_AR_MHC_TRANSPORTS = ("oneshot", "rsag")
+_CLUSTER_AR_MHC_TP8_TOPO_TRANSPORTS = (
+    "island2_oneshot",
+    "island2_rsag",
+    "rd3_full",
+    "topo224_rsag",
+)
+_CLUSTER_AR_MHC_TRANSPORTS = ("oneshot", "rsag", *_CLUSTER_AR_MHC_TP8_TOPO_TRANSPORTS)
 _PARTIAL_STRIDE = 32
 
 
@@ -249,7 +255,27 @@ def cluster_allreduce_transport(tokens: int, world_size: int) -> str:
     2-hop Lamport reduce-scatter + all-gather (``"rsag"``) halves per-rank PCIe
     TX traffic on TP4 (1.5x vs 3.0x payload) while keeping the entire AllReduce +
     mHC + RMSNorm + MXFP8 sequence fused in a single kernel launch.
+    For dual-island / (2,2,4) TP8 (ranks 0..3 and 4..7), enabling
+    ``B12X_MHC_AR_TP8_TOPO=1`` selects topology-aware transports
+    (``"topo224_rsag"`` for ``M <= 2``, ``"island2_rsag"`` for ``M >= 3``) to
+    keep intra-switch reductions local and cut cross-switch uplink traffic.
     """
+    override = os.getenv("B12X_MHC_AR_TRANSPORT", "auto").strip().lower()
+    if override and override != "auto":
+        if override not in _CLUSTER_AR_MHC_TRANSPORTS:
+            raise ValueError(
+                f"B12X_MHC_AR_TRANSPORT must be 'auto' or in {_CLUSTER_AR_MHC_TRANSPORTS}, "
+                f"got {override!r}"
+            )
+        if override in _CLUSTER_AR_MHC_TP8_TOPO_TRANSPORTS and int(world_size) != 8:
+            raise ValueError(
+                f"transport {override!r} requires world_size == 8, got {world_size}"
+            )
+        return override
+    if int(world_size) == 8 and os.getenv("B12X_MHC_AR_TP8_TOPO", "0") not in ("", "0"):
+        if int(tokens) <= 2:
+            return "topo224_rsag"
+        return "island2_rsag"
     if int(world_size) <= 2 or int(tokens) <= CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS:
         return "oneshot"
     return "rsag"
@@ -3364,6 +3390,10 @@ class ClusterMhcAllReducePostYNorm:
             raise ValueError(
                 f"transport must be in {_CLUSTER_AR_MHC_TRANSPORTS}, got {transport!r}"
             )
+        if transport in _CLUSTER_AR_MHC_TP8_TOPO_TRANSPORTS and self.world_size != 8:
+            raise ValueError(
+                f"transport {transport!r} requires world_size == 8, got {self.world_size}"
+            )
         self.transport = str(transport)
         self.norm_eps = float(norm_eps)
         self.norm_is_bf16 = bool(norm_is_bf16)
@@ -3722,7 +3752,7 @@ class ClusterMhcAllReducePostYNorm:
                             acc_lo = acc_lo + lo
                             acc_hi = acc_hi + hi
                     xw[wd] = pack_f32x2_to_bf16x2(acc_lo, acc_hi)
-            else:
+            elif const_expr(self.transport == "rsag"):
                 # 2-hop Lamport reduce-scatter + all-gather with warp-uniform rotated owners.
                 # Every 32-thread warp owns one uniform peer rank, ensuring coalesced 512B
                 # PCIe TLP bursts and zero warp divergence between owner and non-owner warps.
@@ -3824,6 +3854,706 @@ class ClusterMhcAllReducePostYNorm:
                     st_relaxed_sys_global_v4_u32(
                         addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                     )
+            elif const_expr(self.transport == "island2_oneshot"):
+                # 2-hop topology-aware TP8 Lamport AllReduce (islands {0..3} and {4..7}):
+                # Hop 1: intra-island 4-way all-to-all (zero cross-switch uplink traffic).
+                # Hop 2: 1-to-1 cross-switch exchange (rank <-> rank ^ 4, zero incast).
+                island_base = 0 if self.rank < 4 else 4
+                lane4 = self.rank % 4
+                cross_peer = self.rank ^ 4
+                local_base = Int64(slot_table[self.rank]) + region_bytes
+
+                for d in cutlass.range_constexpr(1, 4):
+                    target = island_base + ((lane4 + d) % 4)
+                    dst_addr = Int64(slot_table[target]) + region_bytes + self_shard_off
+                    st_relaxed_sys_global_v4_u32(
+                        dst_addr, self_enc0, self_enc1, self_enc2, self_enc3
+                    )
+
+                # Overlap [M, 4, H] residual stream preload while Hop-1 TLPs are in flight.
+                rw0 = ld_global_v4_u32(res_base + Int64(0) * row_bytes + boff)
+                rw1 = ld_global_v4_u32(res_base + Int64(1) * row_bytes + boff)
+                rw2 = ld_global_v4_u32(res_base + Int64(2) * row_bytes + boff)
+                rw3 = ld_global_v4_u32(res_base + Int64(3) * row_bytes + boff)
+                for wd in cutlass.range_constexpr(4):
+                    rw_buf[0, wd] = rw0[wd]
+                    rw_buf[1, wd] = rw1[wd]
+                    rw_buf[2, wd] = rw2[wd]
+                    rw_buf[3, wd] = rw3[wd]
+
+                isl_words = cute.make_rmem_tensor((4, 4), Uint32)
+                isl_words[lane4, 0] = self_enc0
+                isl_words[lane4, 1] = self_enc1
+                isl_words[lane4, 2] = self_enc2
+                isl_words[lane4, 3] = self_enc3
+
+                waiting = cutlass.Boolean(True)
+                while waiting:
+                    waiting = cutlass.Boolean(False)
+                    for d in cutlass.range_constexpr(1, 4):
+                        pl = (lane4 + d) % 4
+                        peer = island_base + pl
+                        addr = local_base + (
+                            Int64(peer) * shard_packs + pack_idx
+                        ) * Int64(16)
+                        words = ld_relaxed_sys_global_v4_u32(addr)
+                        for wd in cutlass.range_constexpr(4):
+                            isl_words[pl, wd] = words[wd]
+                            waiting = (
+                                waiting
+                                | ((words[wd] & Uint32(0xFFFF)) == Uint32(0))
+                                | ((words[wd] & Uint32(0xFFFF0000)) == Uint32(0))
+                            )
+
+                for d in cutlass.range_constexpr(1, 4):
+                    peer = island_base + ((lane4 + d) % 4)
+                    addr = local_base + (Int64(peer) * shard_packs + pack_idx) * Int64(
+                        16
+                    )
+                    st_relaxed_sys_global_v4_u32(
+                        addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                    )
+
+                isl_sum = cute.make_rmem_tensor((4,), Uint32)
+                for wd in cutlass.range_constexpr(4):
+                    acc_lo = Float32(0.0)
+                    acc_hi = Float32(0.0)
+                    for pl in cutlass.range_constexpr(4):
+                        lo, hi = unpack_bf16x2(isl_words[pl, wd])
+                        if const_expr(pl == 0):
+                            acc_lo = lo
+                            acc_hi = hi
+                        else:
+                            acc_lo = acc_lo + lo
+                            acc_hi = acc_hi + hi
+                    isl_sum[wd] = _encode_bf16_sentinel_word(
+                        pack_f32x2_to_bf16x2(acc_lo, acc_hi)
+                    )
+
+                # Hop 2: 1-to-1 cross-switch exchange with rank ^ 4 on disjoint shard.
+                cross_dst = (
+                    Int64(slot_table[cross_peer]) + region_bytes + self_shard_off
+                )
+                st_relaxed_sys_global_v4_u32(
+                    cross_dst, isl_sum[0], isl_sum[1], isl_sum[2], isl_sum[3]
+                )
+                cross_in_addr = local_base + (
+                    Int64(cross_peer) * shard_packs + pack_idx
+                ) * Int64(16)
+                remote_isl = cute.make_rmem_tensor((4,), Uint32)
+                waiting = cutlass.Boolean(True)
+                while waiting:
+                    words = ld_relaxed_sys_global_v4_u32(cross_in_addr)
+                    waiting = cutlass.Boolean(False)
+                    for wd in cutlass.range_constexpr(4):
+                        remote_isl[wd] = words[wd]
+                        waiting = (
+                            waiting
+                            | ((words[wd] & Uint32(0xFFFF)) == Uint32(0))
+                            | ((words[wd] & Uint32(0xFFFF0000)) == Uint32(0))
+                        )
+                st_relaxed_sys_global_v4_u32(
+                    cross_in_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                )
+
+                for wd in cutlass.range_constexpr(4):
+                    a_lo, a_hi = unpack_bf16x2(isl_sum[wd])
+                    b_lo, b_hi = unpack_bf16x2(remote_isl[wd])
+                    if const_expr(self.rank < 4):
+                        xw[wd] = pack_f32x2_to_bf16x2(a_lo + b_lo, a_hi + b_hi)
+                    else:
+                        xw[wd] = pack_f32x2_to_bf16x2(b_lo + a_lo, b_hi + a_hi)
+            elif const_expr(self.transport == "island2_rsag"):
+                # 3-hop topology-aware TP8 Lamport AllReduce (islands {0..3} and {4..7}):
+                # Phase 1: intra-island 4-way RS to warp-uniform local_owner.
+                # Phase 2: 1-to-1 cross-switch exchange between paired owners (1.0x uplink).
+                # Phase 3: intra-island 4-way AG from local_owner to its 3 island peers.
+                island_base = 0 if self.rank < 4 else 4
+                lane4 = self.rank % 4
+                cross_peer = self.rank ^ 4
+                owner_lane = (
+                    Int32(row) + Int32(c_rank) * Int32(self.num_warps) + Int32(warp)
+                ) % Int32(4)
+                local_owner = Int32(island_base) + owner_lane
+                local_base = Int64(slot_table[self.rank]) + region_bytes
+
+                if local_owner != Int32(self.rank):
+                    dst_addr = (
+                        Int64(slot_table[local_owner]) + region_bytes + self_shard_off
+                    )
+                    st_relaxed_sys_global_v4_u32(
+                        dst_addr, self_enc0, self_enc1, self_enc2, self_enc3
+                    )
+
+                # Overlap [M, 4, H] residual stream preload while Phase-1 TLPs are in flight.
+                rw0 = ld_global_v4_u32(res_base + Int64(0) * row_bytes + boff)
+                rw1 = ld_global_v4_u32(res_base + Int64(1) * row_bytes + boff)
+                rw2 = ld_global_v4_u32(res_base + Int64(2) * row_bytes + boff)
+                rw3 = ld_global_v4_u32(res_base + Int64(3) * row_bytes + boff)
+                for wd in cutlass.range_constexpr(4):
+                    rw_buf[0, wd] = rw0[wd]
+                    rw_buf[1, wd] = rw1[wd]
+                    rw_buf[2, wd] = rw2[wd]
+                    rw_buf[3, wd] = rw3[wd]
+
+                if local_owner == Int32(self.rank):
+                    isl_words = cute.make_rmem_tensor((4, 4), Uint32)
+                    isl_words[lane4, 0] = self_enc0
+                    isl_words[lane4, 1] = self_enc1
+                    isl_words[lane4, 2] = self_enc2
+                    isl_words[lane4, 3] = self_enc3
+
+                    waiting = cutlass.Boolean(True)
+                    while waiting:
+                        waiting = cutlass.Boolean(False)
+                        for d in cutlass.range_constexpr(1, 4):
+                            pl = (lane4 + d) % 4
+                            peer = island_base + pl
+                            addr = local_base + (
+                                Int64(peer) * shard_packs + pack_idx
+                            ) * Int64(16)
+                            words = ld_relaxed_sys_global_v4_u32(addr)
+                            for wd in cutlass.range_constexpr(4):
+                                isl_words[pl, wd] = words[wd]
+                                waiting = (
+                                    waiting
+                                    | ((words[wd] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((words[wd] & Uint32(0xFFFF0000)) == Uint32(0))
+                                )
+
+                    for d in cutlass.range_constexpr(1, 4):
+                        peer = island_base + ((lane4 + d) % 4)
+                        addr = local_base + (
+                            Int64(peer) * shard_packs + pack_idx
+                        ) * Int64(16)
+                        st_relaxed_sys_global_v4_u32(
+                            addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+
+                    isl_sum = cute.make_rmem_tensor((4,), Uint32)
+                    for wd in cutlass.range_constexpr(4):
+                        acc_lo = Float32(0.0)
+                        acc_hi = Float32(0.0)
+                        for pl in cutlass.range_constexpr(4):
+                            lo, hi = unpack_bf16x2(isl_words[pl, wd])
+                            if const_expr(pl == 0):
+                                acc_lo = lo
+                                acc_hi = hi
+                            else:
+                                acc_lo = acc_lo + lo
+                                acc_hi = acc_hi + hi
+                        isl_sum[wd] = _encode_bf16_sentinel_word(
+                            pack_f32x2_to_bf16x2(acc_lo, acc_hi)
+                        )
+
+                    # Phase 2: 1-to-1 cross-switch exchange with paired owner rank ^ 4.
+                    cross_dst = (
+                        Int64(slot_table[cross_peer]) + region_bytes + self_shard_off
+                    )
+                    st_relaxed_sys_global_v4_u32(
+                        cross_dst, isl_sum[0], isl_sum[1], isl_sum[2], isl_sum[3]
+                    )
+                    cross_in_addr = local_base + (
+                        Int64(cross_peer) * shard_packs + pack_idx
+                    ) * Int64(16)
+                    remote_isl = cute.make_rmem_tensor((4,), Uint32)
+                    waiting = cutlass.Boolean(True)
+                    while waiting:
+                        words = ld_relaxed_sys_global_v4_u32(cross_in_addr)
+                        waiting = cutlass.Boolean(False)
+                        for wd in cutlass.range_constexpr(4):
+                            remote_isl[wd] = words[wd]
+                            waiting = (
+                                waiting
+                                | ((words[wd] & Uint32(0xFFFF)) == Uint32(0))
+                                | ((words[wd] & Uint32(0xFFFF0000)) == Uint32(0))
+                            )
+                    st_relaxed_sys_global_v4_u32(
+                        cross_in_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                    )
+
+                    for wd in cutlass.range_constexpr(4):
+                        a_lo, a_hi = unpack_bf16x2(isl_sum[wd])
+                        b_lo, b_hi = unpack_bf16x2(remote_isl[wd])
+                        if const_expr(self.rank < 4):
+                            xw[wd] = _encode_bf16_sentinel_word(
+                                pack_f32x2_to_bf16x2(a_lo + b_lo, a_hi + b_hi)
+                            )
+                        else:
+                            xw[wd] = _encode_bf16_sentinel_word(
+                                pack_f32x2_to_bf16x2(b_lo + a_lo, b_hi + a_hi)
+                            )
+
+                    # Phase 3: intra-island broadcast to the 3 other GPUs in this island.
+                    for d in cutlass.range_constexpr(1, 4):
+                        target = island_base + ((lane4 + d) % 4)
+                        dst_addr = (
+                            Int64(slot_table[target]) + region_bytes + self_shard_off
+                        )
+                        st_relaxed_sys_global_v4_u32(
+                            dst_addr, xw[0], xw[1], xw[2], xw[3]
+                        )
+                else:
+                    # Phase 3: wait on local_owner's reduced pack and clear slot.
+                    addr = local_base + (
+                        Int64(local_owner) * shard_packs + pack_idx
+                    ) * Int64(16)
+                    waiting = cutlass.Boolean(True)
+                    while waiting:
+                        words = ld_relaxed_sys_global_v4_u32(addr)
+                        waiting = cutlass.Boolean(False)
+                        for wd in cutlass.range_constexpr(4):
+                            xw[wd] = words[wd]
+                            waiting = (
+                                waiting
+                                | ((words[wd] & Uint32(0xFFFF)) == Uint32(0))
+                                | ((words[wd] & Uint32(0xFFFF0000)) == Uint32(0))
+                            )
+                    st_relaxed_sys_global_v4_u32(
+                        addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                    )
+            elif const_expr(self.transport == "topo224_rsag"):
+                # True (2, 2, 4) PIX-island topology-aware TP8 Lamport AllReduce:
+                #   Switch A = {0, 1} (PIX), Switch B = {2, 3} (PIX), Switch C = {4, 5, 6, 7} (PIX).
+                # Phase 1: 100% intra-PIX RS to per-switch quarter owners (0 cross-CPU hops).
+                # Phase 2: SINGLE cross-CPU hop 3-way exchange among {oa, ob, oc} (2.0x Q uplink, 2-to-1 incast).
+                # Phase 3: 100% intra-PIX AG from per-switch owner to switch peers (0 cross-CPU hops).
+                q = (
+                    Int32(row) + Int32(c_rank) * Int32(self.num_warps) + Int32(warp)
+                ) % Int32(4)
+                local_base = Int64(slot_table[self.rank]) + region_bytes
+
+                if const_expr(self.rank < 4):
+                    pix_peer = self.rank ^ 1
+                    is_sw_a = self.rank < 2
+                    my_bit = self.rank & 1
+                    is_owner = (q & Int32(1)) == Int32(my_bit)
+                    if not is_owner:
+                        dst_addr = (
+                            Int64(slot_table[pix_peer]) + region_bytes + self_shard_off
+                        )
+                        st_relaxed_sys_global_v4_u32(
+                            dst_addr, self_enc0, self_enc1, self_enc2, self_enc3
+                        )
+
+                    rw0 = ld_global_v4_u32(res_base + Int64(0) * row_bytes + boff)
+                    rw1 = ld_global_v4_u32(res_base + Int64(1) * row_bytes + boff)
+                    rw2 = ld_global_v4_u32(res_base + Int64(2) * row_bytes + boff)
+                    rw3 = ld_global_v4_u32(res_base + Int64(3) * row_bytes + boff)
+                    for wd in cutlass.range_constexpr(4):
+                        rw_buf[0, wd] = rw0[wd]
+                        rw_buf[1, wd] = rw1[wd]
+                        rw_buf[2, wd] = rw2[wd]
+                        rw_buf[3, wd] = rw3[wd]
+
+                    if is_owner:
+                        pix_addr = local_base + (
+                            Int64(pix_peer) * shard_packs + pack_idx
+                        ) * Int64(16)
+                        pix_w = cute.make_rmem_tensor((4,), Uint32)
+                        waiting = cutlass.Boolean(True)
+                        while waiting:
+                            words = ld_relaxed_sys_global_v4_u32(pix_addr)
+                            waiting = cutlass.Boolean(False)
+                            for wd in cutlass.range_constexpr(4):
+                                pix_w[wd] = words[wd]
+                                waiting = (
+                                    waiting
+                                    | ((words[wd] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((words[wd] & Uint32(0xFFFF0000)) == Uint32(0))
+                                )
+                        st_relaxed_sys_global_v4_u32(
+                            pix_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+
+                        self_v = (self_enc0, self_enc1, self_enc2, self_enc3)
+                        sw_sum = cute.make_rmem_tensor((4,), Uint32)
+                        for wd in cutlass.range_constexpr(4):
+                            a_lo, a_hi = unpack_bf16x2(self_v[wd])
+                            b_lo, b_hi = unpack_bf16x2(pix_w[wd])
+                            if const_expr(my_bit == 0):
+                                sw_sum[wd] = _encode_bf16_sentinel_word(
+                                    pack_f32x2_to_bf16x2(a_lo + b_lo, a_hi + b_hi)
+                                )
+                            else:
+                                sw_sum[wd] = _encode_bf16_sentinel_word(
+                                    pack_f32x2_to_bf16x2(b_lo + a_lo, b_hi + a_hi)
+                                )
+
+                        # Phase 2: single cross-CPU hop 3-way exchange with other_pair and oc.
+                        other_pair = self.rank ^ 2
+                        oc = Int32(4) + q
+                        st_relaxed_sys_global_v4_u32(
+                            Int64(slot_table[other_pair]) + region_bytes + self_shard_off,
+                            sw_sum[0],
+                            sw_sum[1],
+                            sw_sum[2],
+                            sw_sum[3],
+                        )
+                        st_relaxed_sys_global_v4_u32(
+                            Int64(slot_table[oc]) + region_bytes + self_shard_off,
+                            sw_sum[0],
+                            sw_sum[1],
+                            sw_sum[2],
+                            sw_sum[3],
+                        )
+                        op_addr = local_base + (
+                            Int64(other_pair) * shard_packs + pack_idx
+                        ) * Int64(16)
+                        oc_addr = local_base + (
+                            Int64(oc) * shard_packs + pack_idx
+                        ) * Int64(16)
+                        op_w = cute.make_rmem_tensor((4,), Uint32)
+                        oc_w = cute.make_rmem_tensor((4,), Uint32)
+                        waiting = cutlass.Boolean(True)
+                        while waiting:
+                            w_op = ld_relaxed_sys_global_v4_u32(op_addr)
+                            w_oc = ld_relaxed_sys_global_v4_u32(oc_addr)
+                            waiting = cutlass.Boolean(False)
+                            for wd in cutlass.range_constexpr(4):
+                                op_w[wd] = w_op[wd]
+                                oc_w[wd] = w_oc[wd]
+                                waiting = (
+                                    waiting
+                                    | ((w_op[wd] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((w_op[wd] & Uint32(0xFFFF0000)) == Uint32(0))
+                                    | ((w_oc[wd] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((w_oc[wd] & Uint32(0xFFFF0000)) == Uint32(0))
+                                )
+                        st_relaxed_sys_global_v4_u32(
+                            op_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                        st_relaxed_sys_global_v4_u32(
+                            oc_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+
+                        for wd in cutlass.range_constexpr(4):
+                            s_lo, s_hi = unpack_bf16x2(sw_sum[wd])
+                            p_lo, p_hi = unpack_bf16x2(op_w[wd])
+                            c_lo, c_hi = unpack_bf16x2(oc_w[wd])
+                            if const_expr(is_sw_a):
+                                ab_lo = s_lo + p_lo
+                                ab_hi = s_hi + p_hi
+                            else:
+                                ab_lo = p_lo + s_lo
+                                ab_hi = p_hi + s_hi
+                            xw[wd] = _encode_bf16_sentinel_word(
+                                pack_f32x2_to_bf16x2(ab_lo + c_lo, ab_hi + c_hi)
+                            )
+
+                        # Phase 3: 100% PIX AG to pix_peer.
+                        st_relaxed_sys_global_v4_u32(
+                            Int64(slot_table[pix_peer]) + region_bytes + self_shard_off,
+                            xw[0],
+                            xw[1],
+                            xw[2],
+                            xw[3],
+                        )
+                    else:
+                        pix_addr = local_base + (
+                            Int64(pix_peer) * shard_packs + pack_idx
+                        ) * Int64(16)
+                        waiting = cutlass.Boolean(True)
+                        while waiting:
+                            words = ld_relaxed_sys_global_v4_u32(pix_addr)
+                            waiting = cutlass.Boolean(False)
+                            for wd in cutlass.range_constexpr(4):
+                                xw[wd] = words[wd]
+                                waiting = (
+                                    waiting
+                                    | ((words[wd] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((words[wd] & Uint32(0xFFFF0000)) == Uint32(0))
+                                )
+                        st_relaxed_sys_global_v4_u32(
+                            pix_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                else:
+                    # Switch C = {4, 5, 6, 7} (4-GPU PIX switch).
+                    lane4 = self.rank - 4
+                    oc = Int32(4) + q
+                    is_owner = oc == Int32(self.rank)
+                    if not is_owner:
+                        dst_addr = (
+                            Int64(slot_table[oc]) + region_bytes + self_shard_off
+                        )
+                        st_relaxed_sys_global_v4_u32(
+                            dst_addr, self_enc0, self_enc1, self_enc2, self_enc3
+                        )
+
+                    rw0 = ld_global_v4_u32(res_base + Int64(0) * row_bytes + boff)
+                    rw1 = ld_global_v4_u32(res_base + Int64(1) * row_bytes + boff)
+                    rw2 = ld_global_v4_u32(res_base + Int64(2) * row_bytes + boff)
+                    rw3 = ld_global_v4_u32(res_base + Int64(3) * row_bytes + boff)
+                    for wd in cutlass.range_constexpr(4):
+                        rw_buf[0, wd] = rw0[wd]
+                        rw_buf[1, wd] = rw1[wd]
+                        rw_buf[2, wd] = rw2[wd]
+                        rw_buf[3, wd] = rw3[wd]
+
+                    if is_owner:
+                        c_words = cute.make_rmem_tensor((4, 4), Uint32)
+                        c_words[lane4, 0] = self_enc0
+                        c_words[lane4, 1] = self_enc1
+                        c_words[lane4, 2] = self_enc2
+                        c_words[lane4, 3] = self_enc3
+
+                        waiting = cutlass.Boolean(True)
+                        while waiting:
+                            waiting = cutlass.Boolean(False)
+                            for d in cutlass.range_constexpr(1, 4):
+                                pl = (lane4 + d) % 4
+                                peer = 4 + pl
+                                addr = local_base + (
+                                    Int64(peer) * shard_packs + pack_idx
+                                ) * Int64(16)
+                                words = ld_relaxed_sys_global_v4_u32(addr)
+                                for wd in cutlass.range_constexpr(4):
+                                    c_words[pl, wd] = words[wd]
+                                    waiting = (
+                                        waiting
+                                        | ((words[wd] & Uint32(0xFFFF)) == Uint32(0))
+                                        | ((words[wd] & Uint32(0xFFFF0000)) == Uint32(0))
+                                    )
+                        for d in cutlass.range_constexpr(1, 4):
+                            peer = 4 + ((lane4 + d) % 4)
+                            addr = local_base + (
+                                Int64(peer) * shard_packs + pack_idx
+                            ) * Int64(16)
+                            st_relaxed_sys_global_v4_u32(
+                                addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                            )
+
+                        sw_c = cute.make_rmem_tensor((4,), Uint32)
+                        for wd in cutlass.range_constexpr(4):
+                            acc_lo = Float32(0.0)
+                            acc_hi = Float32(0.0)
+                            for pl in cutlass.range_constexpr(4):
+                                lo, hi = unpack_bf16x2(c_words[pl, wd])
+                                if const_expr(pl == 0):
+                                    acc_lo = lo
+                                    acc_hi = hi
+                                else:
+                                    acc_lo = acc_lo + lo
+                                    acc_hi = acc_hi + hi
+                            sw_c[wd] = _encode_bf16_sentinel_word(
+                                pack_f32x2_to_bf16x2(acc_lo, acc_hi)
+                            )
+
+                        # Phase 2: single cross-CPU hop 3-way exchange with oa and ob.
+                        oa_c = self.rank & 1
+                        ob_c = 2 + oa_c
+                        st_relaxed_sys_global_v4_u32(
+                            Int64(slot_table[oa_c]) + region_bytes + self_shard_off,
+                            sw_c[0],
+                            sw_c[1],
+                            sw_c[2],
+                            sw_c[3],
+                        )
+                        st_relaxed_sys_global_v4_u32(
+                            Int64(slot_table[ob_c]) + region_bytes + self_shard_off,
+                            sw_c[0],
+                            sw_c[1],
+                            sw_c[2],
+                            sw_c[3],
+                        )
+                        oa_addr = local_base + (
+                            Int64(oa_c) * shard_packs + pack_idx
+                        ) * Int64(16)
+                        ob_addr = local_base + (
+                            Int64(ob_c) * shard_packs + pack_idx
+                        ) * Int64(16)
+                        oa_w = cute.make_rmem_tensor((4,), Uint32)
+                        ob_w = cute.make_rmem_tensor((4,), Uint32)
+                        waiting = cutlass.Boolean(True)
+                        while waiting:
+                            w_oa = ld_relaxed_sys_global_v4_u32(oa_addr)
+                            w_ob = ld_relaxed_sys_global_v4_u32(ob_addr)
+                            waiting = cutlass.Boolean(False)
+                            for wd in cutlass.range_constexpr(4):
+                                oa_w[wd] = w_oa[wd]
+                                ob_w[wd] = w_ob[wd]
+                                waiting = (
+                                    waiting
+                                    | ((w_oa[wd] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((w_oa[wd] & Uint32(0xFFFF0000)) == Uint32(0))
+                                    | ((w_ob[wd] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((w_ob[wd] & Uint32(0xFFFF0000)) == Uint32(0))
+                                )
+                        st_relaxed_sys_global_v4_u32(
+                            oa_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                        st_relaxed_sys_global_v4_u32(
+                            ob_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+
+                        for wd in cutlass.range_constexpr(4):
+                            a_lo, a_hi = unpack_bf16x2(oa_w[wd])
+                            b_lo, b_hi = unpack_bf16x2(ob_w[wd])
+                            c_lo, c_hi = unpack_bf16x2(sw_c[wd])
+                            xw[wd] = _encode_bf16_sentinel_word(
+                                pack_f32x2_to_bf16x2(
+                                    (a_lo + b_lo) + c_lo, (a_hi + b_hi) + c_hi
+                                )
+                            )
+
+                        # Phase 3: 100% PIX AG to the 3 other GPUs on Switch C.
+                        for d in cutlass.range_constexpr(1, 4):
+                            target = 4 + ((lane4 + d) % 4)
+                            dst_addr = (
+                                Int64(slot_table[target])
+                                + region_bytes
+                                + self_shard_off
+                            )
+                            st_relaxed_sys_global_v4_u32(
+                                dst_addr, xw[0], xw[1], xw[2], xw[3]
+                            )
+                    else:
+                        addr = local_base + (
+                            Int64(oc) * shard_packs + pack_idx
+                        ) * Int64(16)
+                        waiting = cutlass.Boolean(True)
+                        while waiting:
+                            words = ld_relaxed_sys_global_v4_u32(addr)
+                            waiting = cutlass.Boolean(False)
+                            for wd in cutlass.range_constexpr(4):
+                                xw[wd] = words[wd]
+                                waiting = (
+                                    waiting
+                                    | ((words[wd] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((words[wd] & Uint32(0xFFFF0000)) == Uint32(0))
+                                )
+                        st_relaxed_sys_global_v4_u32(
+                            addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+            else:
+                # rd3_full: 3-step 1-to-1 hypercube recursive doubling (^1 -> ^2 -> ^4).
+                # Step 1 (^1) is 100% intra-PIX on all 8 GPUs; Step 2 (^2) is intra-PIX on
+                # island {4..7} and 1-to-1 on {0..3}; Step 3 (^4) is 1-to-1 cross-switch.
+                p1 = self.rank ^ 1
+                p2 = self.rank ^ 2
+                p4 = self.rank ^ 4
+                local_base = Int64(slot_table[self.rank]) + region_bytes
+
+                st_relaxed_sys_global_v4_u32(
+                    Int64(slot_table[p1]) + region_bytes + self_shard_off,
+                    self_enc0,
+                    self_enc1,
+                    self_enc2,
+                    self_enc3,
+                )
+
+                # Overlap [M, 4, H] residual stream preload while Step-1 TLPs are in flight.
+                rw0 = ld_global_v4_u32(res_base + Int64(0) * row_bytes + boff)
+                rw1 = ld_global_v4_u32(res_base + Int64(1) * row_bytes + boff)
+                rw2 = ld_global_v4_u32(res_base + Int64(2) * row_bytes + boff)
+                rw3 = ld_global_v4_u32(res_base + Int64(3) * row_bytes + boff)
+                for wd in cutlass.range_constexpr(4):
+                    rw_buf[0, wd] = rw0[wd]
+                    rw_buf[1, wd] = rw1[wd]
+                    rw_buf[2, wd] = rw2[wd]
+                    rw_buf[3, wd] = rw3[wd]
+
+                addr1 = local_base + (Int64(p1) * shard_packs + pack_idx) * Int64(16)
+                r1 = cute.make_rmem_tensor((4,), Uint32)
+                waiting = cutlass.Boolean(True)
+                while waiting:
+                    words = ld_relaxed_sys_global_v4_u32(addr1)
+                    waiting = cutlass.Boolean(False)
+                    for wd in cutlass.range_constexpr(4):
+                        r1[wd] = words[wd]
+                        waiting = (
+                            waiting
+                            | ((words[wd] & Uint32(0xFFFF)) == Uint32(0))
+                            | ((words[wd] & Uint32(0xFFFF0000)) == Uint32(0))
+                        )
+                st_relaxed_sys_global_v4_u32(
+                    addr1, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                )
+
+                self_v = (self_enc0, self_enc1, self_enc2, self_enc3)
+                s1 = cute.make_rmem_tensor((4,), Uint32)
+                for wd in cutlass.range_constexpr(4):
+                    a_lo, a_hi = unpack_bf16x2(self_v[wd])
+                    b_lo, b_hi = unpack_bf16x2(r1[wd])
+                    if const_expr((self.rank & 1) == 0):
+                        s1[wd] = _encode_bf16_sentinel_word(
+                            pack_f32x2_to_bf16x2(a_lo + b_lo, a_hi + b_hi)
+                        )
+                    else:
+                        s1[wd] = _encode_bf16_sentinel_word(
+                            pack_f32x2_to_bf16x2(b_lo + a_lo, b_hi + a_hi)
+                        )
+
+                # Step 2 (^2)
+                st_relaxed_sys_global_v4_u32(
+                    Int64(slot_table[p2]) + region_bytes + self_shard_off,
+                    s1[0],
+                    s1[1],
+                    s1[2],
+                    s1[3],
+                )
+                addr2 = local_base + (Int64(p2) * shard_packs + pack_idx) * Int64(16)
+                r2 = cute.make_rmem_tensor((4,), Uint32)
+                waiting = cutlass.Boolean(True)
+                while waiting:
+                    words = ld_relaxed_sys_global_v4_u32(addr2)
+                    waiting = cutlass.Boolean(False)
+                    for wd in cutlass.range_constexpr(4):
+                        r2[wd] = words[wd]
+                        waiting = (
+                            waiting
+                            | ((words[wd] & Uint32(0xFFFF)) == Uint32(0))
+                            | ((words[wd] & Uint32(0xFFFF0000)) == Uint32(0))
+                        )
+                st_relaxed_sys_global_v4_u32(
+                    addr2, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                )
+
+                s2 = cute.make_rmem_tensor((4,), Uint32)
+                for wd in cutlass.range_constexpr(4):
+                    a_lo, a_hi = unpack_bf16x2(s1[wd])
+                    b_lo, b_hi = unpack_bf16x2(r2[wd])
+                    if const_expr((self.rank & 2) == 0):
+                        s2[wd] = _encode_bf16_sentinel_word(
+                            pack_f32x2_to_bf16x2(a_lo + b_lo, a_hi + b_hi)
+                        )
+                    else:
+                        s2[wd] = _encode_bf16_sentinel_word(
+                            pack_f32x2_to_bf16x2(b_lo + a_lo, b_hi + a_hi)
+                        )
+
+                # Step 3 (^4)
+                st_relaxed_sys_global_v4_u32(
+                    Int64(slot_table[p4]) + region_bytes + self_shard_off,
+                    s2[0],
+                    s2[1],
+                    s2[2],
+                    s2[3],
+                )
+                addr4 = local_base + (Int64(p4) * shard_packs + pack_idx) * Int64(16)
+                r4 = cute.make_rmem_tensor((4,), Uint32)
+                waiting = cutlass.Boolean(True)
+                while waiting:
+                    words = ld_relaxed_sys_global_v4_u32(addr4)
+                    waiting = cutlass.Boolean(False)
+                    for wd in cutlass.range_constexpr(4):
+                        r4[wd] = words[wd]
+                        waiting = (
+                            waiting
+                            | ((words[wd] & Uint32(0xFFFF)) == Uint32(0))
+                            | ((words[wd] & Uint32(0xFFFF0000)) == Uint32(0))
+                        )
+                st_relaxed_sys_global_v4_u32(
+                    addr4, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                )
+
+                for wd in cutlass.range_constexpr(4):
+                    a_lo, a_hi = unpack_bf16x2(s2[wd])
+                    b_lo, b_hi = unpack_bf16x2(r4[wd])
+                    if const_expr((self.rank & 4) == 0):
+                        xw[wd] = pack_f32x2_to_bf16x2(a_lo + b_lo, a_hi + b_hi)
+                    else:
+                        xw[wd] = pack_f32x2_to_bf16x2(b_lo + a_lo, b_hi + a_hi)
 
         # Step C: in-register ClusterMhcPostYNorm (load coefficients after PCIe spin to
         # keep register pressure low and preserve Sinkhorn overlap).
@@ -4047,7 +4777,33 @@ class ClusterMhcAllReducePostYNorm:
                     ] = scale_byte.to(Uint8)
 
 
-@program_cache
+def _cluster_ar_transport_context_key(
+    ordinal: int,
+    hidden: int,
+    world_size: int,
+    rank: int,
+    norm_eps: float,
+    norm_dtype: torch.dtype,
+    *,
+    cluster_size: int | None = None,
+    emit_mxfp8: bool = False,
+    has_addend: bool = False,
+    device_slot_selection: bool = True,
+    slot_bias: int = 0,
+    release_dependents: bool = False,
+    early_release_dependents: bool = False,
+    use_pdl: bool = True,
+    transport: str = "auto",
+):
+    if transport != "auto":
+        return (transport,)
+    return (
+        os.getenv("B12X_MHC_AR_TRANSPORT", "auto").strip().lower(),
+        os.getenv("B12X_MHC_AR_TP8_TOPO", "0").strip(),
+    )
+
+
+@program_cache(context_key=_cluster_ar_transport_context_key)
 def compile_cluster_allreduce_post_y_norm(
     ordinal: int,
     hidden: int,
@@ -4100,7 +4856,7 @@ def compile_cluster_allreduce_post_y_norm(
     # Runtime dispatch clamps requested_cs <= cluster_allreduce_cluster_size(tokens) <= 4,
     # so any cluster_size > _MAX_CLUSTER_ALLREDUCE_SIZE (e.g. legacy cluster_size=8)
     # never compiles unreachable cs=8 cubins.
-    for sample_tokens in (1, 2, 5):
+    for sample_tokens in (1, 2, 4, 5, 8, 16):
         req_cs = (
             int(cluster_size)
             if cluster_size is not None
