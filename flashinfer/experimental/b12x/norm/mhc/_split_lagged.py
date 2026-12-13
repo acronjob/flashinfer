@@ -256,9 +256,10 @@ def cluster_allreduce_transport(tokens: int, world_size: int) -> str:
     TX traffic on TP4 (1.5x vs 3.0x payload) while keeping the entire AllReduce +
     mHC + RMSNorm + MXFP8 sequence fused in a single kernel launch.
     For dual-island / (2,2,4) TP8 (ranks 0..3 and 4..7), enabling
-    ``B12X_MHC_AR_TP8_TOPO=1`` selects topology-aware transports
-    (``"topo224_rsag"`` for ``M <= 2``, ``"island2_rsag"`` for ``M >= 3``) to
-    keep intra-switch reductions local and cut cross-switch uplink traffic.
+    ``B12X_MHC_AR_TP8_TOPO=1`` selects ``"island2_rsag"`` across all
+    ``M = 1..256`` to keep intra-switch reductions local and cut cross-switch
+    uplink traffic (empirically faster than ``"oneshot"``, ``"rsag"``, and
+    ``"topo224_rsag"`` across all ``M = 1..256`` on 8x SM120 PCIe (2,2,4)).
     """
     override = os.getenv("B12X_MHC_AR_TRANSPORT", "auto").strip().lower()
     if override and override != "auto":
@@ -273,8 +274,6 @@ def cluster_allreduce_transport(tokens: int, world_size: int) -> str:
             )
         return override
     if int(world_size) == 8 and os.getenv("B12X_MHC_AR_TP8_TOPO", "0") not in ("", "0"):
-        if int(tokens) <= 2:
-            return "topo224_rsag"
         return "island2_rsag"
     if int(world_size) <= 2 or int(tokens) <= CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS:
         return "oneshot"
